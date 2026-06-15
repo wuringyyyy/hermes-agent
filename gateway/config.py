@@ -428,7 +428,7 @@ _PLATFORM_CONNECTED_CHECKERS: dict[Platform, Callable[[PlatformConfig], bool]] =
     Platform.FEISHU: lambda cfg: bool(cfg.extra.get("app_id")),
     Platform.WECOM: lambda cfg: bool(cfg.extra.get("bot_id")),
     Platform.WECOM_CALLBACK: lambda cfg: bool(
-        cfg.extra.get("corp_id") or cfg.extra.get("apps")
+        cfg.extra.get("corp_id") or cfg.extra.get("apps") or cfg.extra.get("routes")
     ),
     Platform.BLUEBUBBLES: lambda cfg: bool(
         cfg.extra.get("server_url") and cfg.extra.get("password")
@@ -1702,8 +1702,19 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
             "token": os.getenv("WECOM_CALLBACK_TOKEN", ""),
             "encoding_aes_key": os.getenv("WECOM_CALLBACK_ENCODING_AES_KEY", ""),
             "host": os.getenv("WECOM_CALLBACK_HOST", "0.0.0.0"),
+            "path": os.getenv("WECOM_CALLBACK_PATH", "/wecom/callback"),
             "port": int(os.getenv("WECOM_CALLBACK_PORT", "8645")),
         })
+        # WeCom Callback home channel
+        wecom_callback_home = os.getenv("WECOM_CALLBACK_HOME_CHANNEL")
+        if wecom_callback_home:
+            config.platforms[Platform.WECOM_CALLBACK].home_channel = HomeChannel(
+                platform=Platform.WECOM_CALLBACK,
+                chat_id=wecom_callback_home,
+                name=os.getenv("WECOM_CALLBACK_HOME_CHANNEL_NAME", "Home"),
+                thread_id=os.getenv("WECOM_CALLBACK_HOME_CHANNEL_THREAD_ID") or None,
+            )
+
 
     # Weixin (personal WeChat via iLink Bot API)
     weixin_token = os.getenv("WEIXIN_TOKEN")

@@ -518,6 +518,21 @@ async def _send_via_adapter(
     except Exception:
         entry = None
 
+    if entry is None:
+        try:
+            import importlib
+
+            importlib.import_module(f"gateway.platforms.{platform_name}")
+        except Exception:
+            pass
+        else:
+            try:
+                from gateway.platform_registry import platform_registry as _platform_registry
+
+                entry = _platform_registry.get(platform_name)
+            except Exception:
+                entry = None
+
     if entry is not None and entry.standalone_sender_fn is not None:
         try:
             result = await entry.standalone_sender_fn(

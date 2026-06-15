@@ -645,6 +645,37 @@ class TestInboundMessages:
 class TestWeComZombieSessionFix:
     """Tests for PR #11572 — device_id, markdown reply, group req_id fallback."""
 
+    @pytest.mark.asyncio
+    async def test_read_events_rejects_already_closed_websocket(self):
+        """A failed handshake must not leave the listener in a busy loop."""
+        from gateway.platforms.wecom import WeComAdapter
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._running = True
+        adapter._ws = SimpleNamespace(closed=True)
+
+        with pytest.raises(RuntimeError, match="WebSocket not connected"):
+            await adapter._read_events()
+
+    @pytest.mark.asyncio
+    async def test_read_events_raises_when_websocket_closes_between_reads(self):
+        """A close observed by the loop condition must enter reconnect backoff."""
+        from gateway.platforms.wecom import WeComAdapter
+
+        class _ClosingWS:
+            closed = False
+
+            async def receive(self):
+                self.closed = True
+                return SimpleNamespace(type=object(), data=None)
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._running = True
+        adapter._ws = _ClosingWS()
+
+        with pytest.raises(RuntimeError, match="WeCom websocket closed"):
+            await adapter._read_events()
+
     def test_adapter_generates_stable_device_id_per_instance(self):
         from gateway.platforms.wecom import WeComAdapter
 
@@ -830,4 +861,3 @@ class TestWeComZombieSessionFix:
         adapter._send_request.assert_awaited_once()
         cmd = adapter._send_request.await_args.args[0]
         assert cmd == APP_CMD_SEND
-
