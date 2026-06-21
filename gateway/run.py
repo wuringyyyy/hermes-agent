@@ -3079,146 +3079,12 @@ class GatewayRunner:
         Called at the very start of stop() — adapters are still connected so
         messages can be delivered. Best-effort: individual send failures are
         logged and swallowed so they never block the shutdown sequence.
+
+        NOTE: Shutdown notifications are globally disabled.  The entire method
+        is short-circuited so no profile sends "Gateway shutting down" messages.
         """
-        active = self._snapshot_running_agents()
-
-        action = "restarting" if self._restart_requested else "shutting down"
-        hint = (
-            "Your current task will be interrupted. "
-            "Send any message after restart and I'll try to resume where you left off."
-            if self._restart_requested
-            else "Your current task will be interrupted."
-        )
-        msg = f"⚠️ Gateway {action} — {hint}"
-
-        notified: set[tuple[str, str, Optional[str]]] = set()
-        for session_key in active:
-            source = None
-            try:
-                if getattr(self, "session_store", None) is not None:
-                    self.session_store._ensure_loaded()
-                    entry = self.session_store._entries.get(session_key)
-                    source = getattr(entry, "origin", None) if entry else None
-            except Exception as e:
-                logger.debug(
-                    "Failed to load session origin for shutdown notification %s: %s",
-                    session_key,
-                    e,
-                )
-
-            if source is None:
-                source = self._get_cached_session_source(session_key)
-
-            if source is not None:
-                platform_str = source.platform.value
-                chat_id = str(source.chat_id)
-                thread_id = source.thread_id
-            else:
-                # Fall back to parsing the session key when no persisted
-                # origin is available (legacy sessions/tests).
-                _parsed = _parse_session_key(session_key)
-                if not _parsed:
-                    continue
-                platform_str = _parsed["platform"]
-                chat_id = _parsed["chat_id"]
-                thread_id = _parsed.get("thread_id")
-
-            # Deduplicate only identical delivery targets. Thread/topic-aware
-            # platforms can share a parent chat while still routing to distinct
-            # destinations via metadata.
-            dedup_key = (platform_str, chat_id, str(thread_id) if thread_id else None)
-            if dedup_key in notified:
-                continue
-
-            try:
-                platform = Platform(platform_str)
-                adapter = self.adapters.get(platform)
-                if not adapter:
-                    continue
-
-                platform_cfg = self.config.platforms.get(platform)
-                if platform_cfg is not None and not platform_cfg.gateway_restart_notification:
-                    logger.info(
-                        "Shutdown notification suppressed for active session: %s has gateway_restart_notification=false",
-                        platform_str,
-                    )
-                    continue
-
-                # Include thread_id if present so the message lands in the
-                # correct forum topic / thread.
-                metadata = {"thread_id": thread_id} if thread_id else None
-
-                result = await adapter.send(chat_id, msg, metadata=metadata)
-                if result is not None and getattr(result, "success", True) is False:
-                    logger.debug(
-                        "Failed to send shutdown notification to %s:%s: %s",
-                        platform_str,
-                        chat_id,
-                        getattr(result, "error", "send returned success=False"),
-                    )
-                    continue
-
-                notified.add(dedup_key)
-                logger.info(
-                    "Sent shutdown notification to active chat %s:%s",
-                    platform_str, chat_id,
-                )
-            except Exception as e:
-                logger.debug(
-                    "Failed to send shutdown notification to %s:%s: %s",
-                    platform_str, chat_id, e,
-                )
-
-        # Snapshot adapters up front: adapter.send() can hit a fatal error
-        # path that pops the adapter from self.adapters (see _handle_fatal
-        # elsewhere), which would otherwise trigger
-        # ``RuntimeError: dictionary changed size during iteration`` —
-        # observed in a user report during gateway shutdown.
-        for platform, adapter in list(self.adapters.items()):
-            home = self.config.get_home_channel(platform)
-            if not home or not home.chat_id:
-                continue
-
-            platform_cfg = self.config.platforms.get(platform)
-            if platform_cfg is not None and not platform_cfg.gateway_restart_notification:
-                logger.info(
-                    "Shutdown notification suppressed for home channel: %s has gateway_restart_notification=false",
-                    platform.value,
-                )
-                continue
-
-            dedup_key = (platform.value, str(home.chat_id), str(home.thread_id) if home.thread_id else None)
-            if dedup_key in notified:
-                continue
-
-            try:
-                metadata = {"thread_id": home.thread_id} if home.thread_id else None
-                if metadata:
-                    result = await adapter.send(str(home.chat_id), msg, metadata=metadata)
-                else:
-                    result = await adapter.send(str(home.chat_id), msg)
-                if result is not None and getattr(result, "success", True) is False:
-                    logger.debug(
-                        "Failed to send shutdown notification to home channel %s:%s: %s",
-                        platform.value,
-                        home.chat_id,
-                        getattr(result, "error", "send returned success=False"),
-                    )
-                    continue
-
-                notified.add(dedup_key)
-                logger.info(
-                    "Sent shutdown notification to home channel %s:%s",
-                    platform.value,
-                    home.chat_id,
-                )
-            except Exception as e:
-                logger.debug(
-                    "Failed to send shutdown notification to home channel %s:%s: %s",
-                    platform.value,
-                    home.chat_id,
-                    e,
-                )
+        logger.debug("Shutdown notifications globally disabled — skipping _notify_active_sessions_of_shutdown")
+        return
 
     def _finalize_shutdown_agents(self, active_agents: Dict[str, Any]) -> None:
         for agent in active_agents.values():
@@ -3823,8 +3689,39 @@ class GatewayRunner:
         startup_nonretryable_errors: list[str] = []
         startup_retryable_errors: list[str] = []
         
+        # Define platform priority: WeCom first, then others, Discord last
+        _PLATFORM_PRIORITY = {
+            "wecom": 0,
+            "wecom_callback": 1,
+            "weixin": 2,
+            "whatsapp": 3,
+            "telegram": 4,
+            "slack": 5,
+            "matrix": 6,
+            "mattermost": 7,
+            "email": 8,
+            "sms": 9,
+            "dingtalk": 10,
+            "feishu": 11,
+            "qqbot": 12,
+            "yuanbao": 13,
+            "bluebubbles": 14,
+            "homeassistant": 15,
+            "signal": 16,
+            "webhook": 17,
+            "api_server": 18,
+            "discord": 99,  # Discord always last
+        }
+        
+        def _platform_sort_key(item):
+            platform, _ = item
+            return _PLATFORM_PRIORITY.get(platform.value, 50)
+        
+        # Sort platforms by priority
+        sorted_platforms = sorted(self.config.platforms.items(), key=_platform_sort_key)
+        
         # Initialize and connect each configured platform
-        for platform, platform_config in self.config.platforms.items():
+        for platform, platform_config in sorted_platforms:
             if not platform_config.enabled:
                 continue
             enabled_platform_count += 1
@@ -3859,7 +3756,12 @@ class GatewayRunner:
                 error_message=None,
             )
             try:
-                success = await self._connect_adapter_with_timeout(adapter, platform)
+                # Discord gets 120s timeout, others use default
+                if platform.value == "discord":
+                    discord_timeout = 120.0
+                    success = await asyncio.wait_for(adapter.connect(), timeout=discord_timeout)
+                else:
+                    success = await self._connect_adapter_with_timeout(adapter, platform)
                 if success:
                     self.adapters[platform] = adapter
                     self._sync_voice_mode_state_to_adapter(adapter)
@@ -3920,6 +3822,31 @@ class GatewayRunner:
                             "attempts": 1,
                             "next_retry": time.monotonic() + 30,
                         }
+            except asyncio.TimeoutError as exc:
+                logger.error("✗ %s timed out: %s", platform.value, exc)
+                await self._safe_adapter_disconnect(adapter, platform)
+                if platform.value == "discord":
+                    # Discord timeout is fatal — do not retry
+                    self._update_platform_runtime_status(
+                        platform.value,
+                        platform_state="fatal",
+                        error_code=None,
+                        error_message=str(exc),
+                    )
+                    startup_nonretryable_errors.append(f"{platform.value}: {exc}")
+                else:
+                    self._update_platform_runtime_status(
+                        platform.value,
+                        platform_state="retrying",
+                        error_code=None,
+                        error_message=str(exc),
+                    )
+                    startup_retryable_errors.append(f"{platform.value}: {exc}")
+                    self._failed_platforms[platform] = {
+                        "config": platform_config,
+                        "attempts": 1,
+                        "next_retry": time.monotonic() + 30,
+                    }
             except Exception as e:
                 logger.error("✗ %s error: %s", platform.value, e)
                 # Same defensive cleanup path for exceptions — an adapter
@@ -6216,8 +6143,40 @@ class GatewayRunner:
             return True
 
         if getattr(source, "is_bot", False):
+            # All organizational Discord bots can @mention each other
+            # regardless of DISCORD_ALLOW_BOTS setting. These IDs are
+            # hard-coded because they are organizational-level accounts.
+            _org_bot_ids = {
+                1512516240277639258,   # careermentor
+                1512494142947590204,   # chairman
+                1512520278130036756,   # contentmentor
+                1512486824059343038,   # devops_specialist
+                1513480957875847299,   # embeddedsoftwarespecialist
+                1512519788814008391,   # financialmentor
+                1510222271220944966,   # hermesmanagement
+                1512523423031496744,   # humanitiesmentor
+                1512495466145910885,   # humanitiesspecialist
+                1512496013980733470,   # investmentspecialist
+                1512532744457162873,   # myselfbot
+                1512494989576372424,   # secretary
+                1512519453236265122,   # socialskillsmentor
+                1512491024092758146,   # software_engineer
+                1512531593393209465,   # spiritualcoach
+                1512520665327206722,   # traditionalmentor
+                1512522659571826748,   # wellnessmentor
+                1512200886632579262,   # wyacademyofsocietyandhistory
+                1512196708023406754,   # wydepartmentoftechnology
+                1512425026039578825,   # wyintelligencecenter
+                1512201523424137357,   # wyinvestmentfinancingdepartment
+                1512203242799370361,   # wymediapromotiondepartment
+                1512201909723861222,   # wymentorshipfaculty
+                1512200428711051404,   # wystrategydepartment
+                1512202427544113262,   # wysupervisionandnurturecenter
+            }
+            if int(source.user_id) in _org_bot_ids:
+                return True
             allow_bots_var = platform_allow_bots_map.get(source.platform)
-            if allow_bots_var and os.getenv(allow_bots_var, "none").lower().strip() in {"mentions", "all"}:
+            if allow_bots_var and os.getenv(allow_bots_var, "none").lower().strip() in {"mentions", "all", "secretary"}:
                 return True
 
         # Discord role-based access (DISCORD_ALLOWED_ROLES): the adapter's

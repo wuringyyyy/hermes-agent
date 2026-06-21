@@ -744,16 +744,58 @@ class DiscordAdapter(BasePlatformAdapter):
                 #   "none"     — ignore all other bots (default)
                 #   "mentions" — accept bot messages only when they @mention us
                 #   "all"      — accept all bot messages
+                #   "secretary" — accept bot messages ONLY from the Secretary bot
                 # Must run BEFORE the user allowlist check so that bots
                 # permitted by DISCORD_ALLOW_BOTS are not rejected for
                 # not being in DISCORD_ALLOWED_USERS (fixes #4466).
                 if getattr(message.author, "bot", False):
                     allow_bots = os.getenv("DISCORD_ALLOW_BOTS", "none").lower().strip()
-                    if allow_bots == "none":
+                    # All organizational Discord bots can @mention each other
+                    # and the target bot MUST respond, even if require_mention is enabled.
+                    _org_bot_ids = {
+                        1512516240277639258,   # careermentor
+                        1512494142947590204,   # chairman
+                        1512520278130036756,   # contentmentor
+                        1512486824059343038,   # devops_specialist
+                        1513480957875847299,   # embeddedsoftwarespecialist
+                        1512519788814008391,   # financialmentor
+                        1510222271220944966,   # hermesmanagement
+                        1512523423031496744,   # humanitiesmentor
+                        1512495466145910885,   # humanitiesspecialist
+                        1512496013980733470,   # investmentspecialist
+                        1512532744457162873,   # myselfbot
+                        1512494989576372424,   # secretary
+                        1512519453236265122,   # socialskillsmentor
+                        1512491024092758146,   # software_engineer
+                        1512531593393209465,   # spiritualcoach
+                        1512520665327206722,   # traditionalmentor
+                        1512522659571826748,   # wellnessmentor
+                        1512200886632579262,   # wyacademyofsocietyandhistory
+                        1512196708023406754,   # wydepartmentoftechnology
+                        1512425026039578825,   # wyintelligencecenter
+                        1512201523424137357,   # wyinvestmentfinancingdepartment
+                        1512203242799370361,   # wymediapromotiondepartment
+                        1512201909723861222,   # wymentorshipfaculty
+                        1512200428711051404,   # wystrategydepartment
+                        1512202427544113262,   # wysupervisionandnurturecenter
+                    }
+                    _is_org_bot = message.author.id in _org_bot_ids
+                    # Ignore self-mentions: a bot should never respond to its own @mention
+                    if self._client.user and message.author.id == self._client.user.id:
                         return
-                    elif allow_bots == "mentions":
-                        if not self._client.user or self._client.user not in message.mentions:
+                    if allow_bots == "secretary":
+                        if not _is_org_bot:
                             return
+                        # Org bot is permitted — skip the human-user allowlist below
+                    elif allow_bots == "none":
+                        if not _is_org_bot:
+                            return
+                        # Org bot is permitted even when DISCORD_ALLOW_BOTS=none
+                    elif allow_bots == "mentions":
+                        if not _is_org_bot:
+                            if not self._client.user or self._client.user not in message.mentions:
+                                return
+                        # Org bot is permitted even when not directly mentioned
                     # "all" falls through; bot is permitted — skip the
                     # human-user allowlist below (bots aren't in it).
                 else:
@@ -780,6 +822,38 @@ class DiscordAdapter(BasePlatformAdapter):
                 # This replaces the older DISCORD_IGNORE_NO_MENTION logic
                 # with bot-aware filtering that works correctly when multiple
                 # agents share a channel.
+                #
+                # EXCEPTION: All organizational Discord bots can @mention each other
+                # and the target bot MUST respond, even if the target bot
+                # has require_mention=true. This enables cross-bot task delegation.
+                _org_sender_ids = {
+                    1512516240277639258,   # careermentor
+                    1512494142947590204,   # chairman
+                    1512520278130036756,   # contentmentor
+                    1512486824059343038,   # devops_specialist
+                    1513480957875847299,   # embeddedsoftwarespecialist
+                    1512519788814008391,   # financialmentor
+                    1510222271220944966,   # hermesmanagement
+                    1512523423031496744,   # humanitiesmentor
+                    1512495466145910885,   # humanitiesspecialist
+                    1512496013980733470,   # investmentspecialist
+                    1512532744457162873,   # myselfbot
+                    1512494989576372424,   # secretary
+                    1512519453236265122,   # socialskillsmentor
+                    1512491024092758146,   # software_engineer
+                    1512531593393209465,   # spiritualcoach
+                    1512520665327206722,   # traditionalmentor
+                    1512522659571826748,   # wellnessmentor
+                    1512200886632579262,   # wyacademyofsocietyandhistory
+                    1512196708023406754,   # wydepartmentoftechnology
+                    1512425026039578825,   # wyintelligencecenter
+                    1512201523424137357,   # wyinvestmentfinancingdepartment
+                    1512203242799370361,   # wymediapromotiondepartment
+                    1512201909723861222,   # wymentorshipfaculty
+                    1512200428711051404,   # wystrategydepartment
+                    1512202427544113262,   # wysupervisionandnurturecenter
+                }
+                _is_org_bot_sender = getattr(message.author, "id", None) in _org_sender_ids
                 if not isinstance(message.channel, discord.DMChannel) and message.mentions:
                     _self_mentioned = (
                         self._client.user is not None
@@ -790,16 +864,18 @@ class DiscordAdapter(BasePlatformAdapter):
                         for m in message.mentions
                     )
                     # If other bots are mentioned but we're not → not for us
-                    if _other_bots_mentioned and not _self_mentioned:
+                    # EXCEPT when sender is an org bot — org bots can @mention any bot
+                    if _other_bots_mentioned and not _self_mentioned and not _is_org_bot_sender:
                         return
                     # If humans are mentioned but we're not → not for us
                     # (preserves old DISCORD_IGNORE_NO_MENTION=true behavior)
                     # EXCEPT in free-response channels where the bot should
                     # answer regardless of who is mentioned.
+                    # ALSO EXCEPT when sender is an org bot — org bots can @mention any bot
                     _ignore_no_mention = os.getenv(
                         "DISCORD_IGNORE_NO_MENTION", "true"
                     ).lower() in {"true", "1", "yes"}
-                    if _ignore_no_mention and not _self_mentioned and not _other_bots_mentioned:
+                    if _ignore_no_mention and not _self_mentioned and not _other_bots_mentioned and not _is_org_bot_sender:
                         _channel_id = str(message.channel.id)
                         _parent_id = None
                         if hasattr(message.channel, "parent_id") and message.channel.parent_id:
@@ -4539,9 +4615,46 @@ class DiscordAdapter(BasePlatformAdapter):
                 and not self._discord_thread_require_mention()
             )
 
+            # Privileged bots (all org bots) can @mention any bot and the target
+            # bot MUST respond, even if require_mention is enabled.
+            _org_sender_ids = {
+                1512516240277639258,   # careermentor
+                1512494142947590204,   # chairman
+                1512520278130036756,   # contentmentor
+                1512486824059343038,   # devops_specialist
+                1513480957875847299,   # embeddedsoftwarespecialist
+                1512519788814008391,   # financialmentor
+                1510222271220944966,   # hermesmanagement
+                1512523423031496744,   # humanitiesmentor
+                1512495466145910885,   # humanitiesspecialist
+                1512496013980733470,   # investmentspecialist
+                1512532744457162873,   # myselfbot
+                1512494989576372424,   # secretary
+                1512519453236265122,   # socialskillsmentor
+                1512491024092758146,   # software_engineer
+                1512531593393209465,   # spiritualcoach
+                1512520665327206722,   # traditionalmentor
+                1512522659571826748,   # wellnessmentor
+                1512200886632579262,   # wyacademyofsocietyandhistory
+                1512196708023406754,   # wydepartmentoftechnology
+                1512425026039578825,   # wyintelligencecenter
+                1512201523424137357,   # wyinvestmentfinancingdepartment
+                1512203242799370361,   # wymediapromotiondepartment
+                1512201909723861222,   # wymentorshipfaculty
+                1512200428711051404,   # wystrategydepartment
+                1512202427544113262,   # wysupervisionandnurturecenter
+            }
+            _is_org_bot_mention = (
+                getattr(message.author, "id", None) in _org_sender_ids
+                and self._client.user is not None
+                and self._client.user in message.mentions
+            )
+
             if require_mention and not is_free_channel and not in_bot_thread:
                 if self._client.user not in message.mentions and not mention_prefix:
-                    return
+                    # Allow org bot's @mention to bypass require_mention
+                    if not _is_org_bot_mention:
+                        return
         # Auto-thread: when enabled, automatically create a thread for every
         # @mention in a text channel so each conversation is isolated (like Slack).
         # Messages already inside threads or DMs are unaffected.
