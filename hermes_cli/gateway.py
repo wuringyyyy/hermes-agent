@@ -2139,6 +2139,23 @@ def _build_service_path_dirs(project_root: Path | None = None) -> list[str]:
     return candidates
 
 
+def _systemd_version() -> int:
+    """Return the installed systemd version, or 0 if unavailable."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        # First line looks like: systemd 249 (249.11-0ubuntu3.19)
+        first_line = result.stdout.strip().splitlines()[0]
+        return int(first_line.split()[1])
+    except Exception:
+        return 0
+
+
 def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) -> str:
     python_path = get_python_path()
     working_dir = str(PROJECT_ROOT)
@@ -2161,6 +2178,15 @@ def generate_systemd_unit(system: bool = False, run_as_user: str | None = None) 
     # (#8202). 30s of headroom covers the worst case we've observed.
     _drain_timeout = int(_get_restart_drain_timeout() or 0)
     restart_timeout = max(60, _drain_timeout) + 30
+
+    # RestartMaxDelaySec / RestartSteps were introduced in systemd 254.
+    # Older versions (e.g. Ubuntu 22.04's systemd 249) ignore them with a
+    # warning on every daemon-reload, so skip them for compatibility.
+    restart_backoff_lines = ""
+    if _systemd_version() >= 254:
+        restart_backoff_lines = """RestartMaxDelaySec=300
+RestartSteps=5
+"""
 
     if system:
         username, group_name, home_dir = _system_service_identity(run_as_user)
@@ -2197,9 +2223,7 @@ Environment="VIRTUAL_ENV={venv_dir}"
 Environment="HERMES_HOME={hermes_home}"
 Restart=always
 RestartSec=5
-RestartMaxDelaySec=300
-RestartSteps=5
-RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
+{restart_backoff_lines}RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
 KillMode=mixed
 KillSignal=SIGTERM
 ExecReload=/bin/kill -USR1 $MAINPID
@@ -2232,9 +2256,7 @@ Environment="VIRTUAL_ENV={venv_dir}"
 Environment="HERMES_HOME={hermes_home}"
 Restart=always
 RestartSec=5
-RestartMaxDelaySec=300
-RestartSteps=5
-RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
+{restart_backoff_lines}RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
 KillMode=mixed
 KillSignal=SIGTERM
 ExecReload=/bin/kill -USR1 $MAINPID

@@ -17949,6 +17949,20 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             _shutdown_ctx = None
             logger.debug("snapshot_shutdown_context failed: %s", _e)
 
+        # When systemd manages the gateway, a SIGTERM from a `systemctl stop`
+        # is an intentional service stop. Without this, every `systemctl stop`
+        # exits with code 1 and is reported as a failure, even though the
+        # shutdown was graceful. We keep the marker-based path above so that
+        # non-systemd stops (e.g. `hermes gateway stop`) continue to work.
+        if (
+            not planned_takeover
+            and not planned_stop
+            and received_signal == signal.SIGTERM
+            and _shutdown_ctx is not None
+            and _shutdown_ctx.get("under_systemd")
+        ):
+            planned_stop = True
+
         if planned_takeover:
             logger.info(
                 "Received %s as a planned --replace takeover — exiting cleanly",

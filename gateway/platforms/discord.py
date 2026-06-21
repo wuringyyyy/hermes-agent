@@ -926,8 +926,54 @@ class DiscordAdapter(BasePlatformAdapter):
             if self._slash_commands:
                 self._register_slash_commands()
 
-            # Start the bot in background
+            # Start the bot in background with exception isolation so
+            # proxy/network failures do not propagate uncaught and crash
+            # the entire gateway event loop (#2026-06-21_009).
             self._bot_task = asyncio.create_task(self._client.start(self.config.token))
+
+            # Add done-callback to catch any exception that escapes the
+            # discord.py client (e.g. ProxyConnectionError, ClientOSError)
+            # and convert it into a controlled fatal error on this adapter
+            # instead of an unretrieved Task exception that kills the loop.
+            def _on_bot_task_done(task: asyncio.Task) -> None:
+                if task.cancelled():
+                    return
+                exc = task.exception()
+                if exc is None:
+                    return
+                # Map known proxy/network errors to retryable fatal error
+                _retryable = True
+                _code = "discord_proxy_error"
+                _msg = str(exc)
+                _exc_type = type(exc).__name__
+                if _exc_type in (
+                    "ProxyConnectionError",
+                    "ProxyError",
+                    "ClientOSError",
+                    "ClientConnectorError",
+                    "ConnectionResetError",
+                ):
+                    _code = "discord_proxy_error"
+                    _retryable = True
+                elif _exc_type in ("GatewayNotFound", "HTTPException", "Forbidden"):
+                    _code = "discord_api_error"
+                    _retryable = False
+                logger.error(
+                    "[%s] Discord bot task failed with %s: %s",
+                    adapter_self.name,
+                    _exc_type,
+                    _msg,
+                    exc_info=True,
+                )
+                adapter_self._set_fatal_error(_code, _msg, retryable=_retryable)
+                # Notify the runner so it can queue us for reconnection
+                if adapter_self._fatal_error_handler:
+                    try:
+                        asyncio.create_task(adapter_self._fatal_error_handler(adapter_self))
+                    except Exception:
+                        pass
+
+            self._bot_task.add_done_callback(_on_bot_task_done)
 
             # Wait for ready
             await asyncio.wait_for(self._ready_event.wait(), timeout=30)
