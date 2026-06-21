@@ -3229,45 +3229,99 @@ class SessionDB:
         """Return all sessions in handoff_state='pending', oldest first.
 
         Used by the gateway's handoff watcher.
+        Thread-safe: opens a fresh connection per call so this can run in
+        asyncio.run_in_executor without sharing self._conn across threads.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT * FROM sessions "
-                "WHERE handoff_state = 'pending' "
-                "ORDER BY started_at ASC"
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=1.0,
+                check_same_thread=False,
+                isolation_level=None,
             )
-            return [dict(r) for r in cur.fetchall()]
+            conn.row_factory = sqlite3.Row
+            try:
+                cur = conn.execute(
+                    "SELECT * FROM sessions "
+                    "WHERE handoff_state = 'pending' "
+                    "ORDER BY started_at ASC"
+                )
+                return [dict(r) for r in cur.fetchall()]
+            finally:
+                conn.close()
         except Exception:
             return []
 
     def claim_handoff(self, session_id: str) -> bool:
-        """Atomically transition pending → running. Returns True if claimed."""
-        def _do(conn):
-            cur = conn.execute(
-                "UPDATE sessions SET handoff_state = 'running' "
-                "WHERE id = ? AND handoff_state = 'pending'",
-                (session_id,),
+        """Atomically transition pending → running. Returns True if claimed.
+
+        Thread-safe: opens a fresh connection per call.
+        """
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=1.0,
+                check_same_thread=False,
+                isolation_level=None,
             )
-            return cur.rowcount > 0
-        return self._execute_write(_do)
+            try:
+                cur = conn.execute(
+                    "UPDATE sessions SET handoff_state = 'running' "
+                    "WHERE id = ? AND handoff_state = 'pending'",
+                    (session_id,),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+        except Exception:
+            return False
 
     def complete_handoff(self, session_id: str) -> None:
-        """Mark a handoff as completed."""
-        def _do(conn):
-            conn.execute(
-                "UPDATE sessions SET handoff_state = 'completed', "
-                "handoff_error = NULL WHERE id = ?",
-                (session_id,),
+        """Mark a handoff as completed.
+
+        Thread-safe: opens a fresh connection per call.
+        """
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=1.0,
+                check_same_thread=False,
+                isolation_level=None,
             )
-        self._execute_write(_do)
+            try:
+                conn.execute(
+                    "UPDATE sessions SET handoff_state = 'completed', "
+                    "handoff_error = NULL WHERE id = ?",
+                    (session_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
 
     def fail_handoff(self, session_id: str, error: str) -> None:
-        """Mark a handoff as failed and record the reason."""
-        def _do(conn):
-            conn.execute(
-                "UPDATE sessions SET handoff_state = 'failed', "
-                "handoff_error = ? WHERE id = ?",
-                (error[:500], session_id),
+        """Mark a handoff as failed and record the reason.
+
+        Thread-safe: opens a fresh connection per call.
+        """
+        try:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=1.0,
+                check_same_thread=False,
+                isolation_level=None,
             )
-        self._execute_write(_do)
+            try:
+                conn.execute(
+                    "UPDATE sessions SET handoff_state = 'failed', "
+                    "handoff_error = ? WHERE id = ?",
+                    (error[:500], session_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
 

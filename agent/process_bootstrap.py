@@ -125,6 +125,13 @@ def _get_proxy_from_env() -> Optional[str]:
 
 def _get_proxy_for_base_url(base_url: Optional[str]) -> Optional[str]:
     """Return an env-configured proxy unless NO_PROXY excludes this base URL."""
+    host = base_url_hostname(base_url or "")
+    if host and host.endswith("chatgpt.com"):
+        for key in ("OPENAI_CODEX_PROXY", "CHATGPT_CODEX_PROXY"):
+            value = os.environ.get(key, "").strip()
+            if value:
+                return normalize_proxy_url(value)
+
     proxy = _get_proxy_from_env()
     if not proxy or not base_url:
         return proxy

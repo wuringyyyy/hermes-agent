@@ -184,6 +184,8 @@ class WeComAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
         self._device_id = uuid.uuid4().hex
         self._last_chat_req_ids: Dict[str, str] = {}
+        # Single-reply restriction: track which req_ids have already received a reply
+        self._replied_req_ids: set = set()
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -352,7 +354,7 @@ class WeComAdapter(BasePlatformAdapter):
 
     async def _read_events(self) -> None:
         """Read websocket frames until the connection closes."""
-        if not self._ws:
+        if not self._ws or self._ws.closed:
             raise RuntimeError("WebSocket not connected")
 
         while self._running and self._ws and not self._ws.closed:
@@ -363,6 +365,9 @@ class WeComAdapter(BasePlatformAdapter):
                     await self._dispatch_payload(payload)
             elif msg.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSING}:
                 raise RuntimeError("WeCom websocket closed")
+
+        if self._running:
+            raise RuntimeError("WeCom websocket closed")
 
     async def _heartbeat_loop(self) -> None:
         """Send lightweight application-level pings."""
@@ -1352,7 +1357,22 @@ class WeComAdapter(BasePlatformAdapter):
             if not reply_req_id and chat_id in self._last_chat_req_ids:
                 reply_req_id = self._last_chat_req_ids[chat_id]
 
+            # Single-reply restriction: only one reply per user message
+            if reply_req_id and reply_req_id in self._replied_req_ids:
+                logger.debug(
+                    "[%s] Skipping duplicate reply to req_id %s (single-reply restriction)",
+                    self.name, reply_req_id,
+                )
+                return SendResult(success=True, message_id="skipped")
+
             if reply_req_id:
+                self._replied_req_ids.add(reply_req_id)
+                # Prevent unbounded growth: keep only last 1000 entries
+                if len(self._replied_req_ids) > 1000:
+                    # Remove oldest entries (arbitrary for set, but keeps size bounded)
+                    to_remove = len(self._replied_req_ids) - 1000
+                    for _ in range(to_remove):
+                        self._replied_req_ids.pop()
                 response = await self._send_reply_markdown(reply_req_id, content)
             else:
                 response = await self._send_request(

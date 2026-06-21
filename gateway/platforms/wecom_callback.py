@@ -36,6 +36,7 @@ except ImportError:
     HTTPX_AVAILABLE = False
 
 from gateway.config import Platform, PlatformConfig
+from gateway.platform_registry import PlatformEntry, platform_registry
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, MessageType, SendResult
 from gateway.platforms.wecom_crypto import WXBizMsgCrypt, WeComCryptoError
 
@@ -60,6 +61,23 @@ class WecomCallbackAdapter(BasePlatformAdapter):
         self._port = int(extra.get("port") or DEFAULT_PORT)
         self._path = str(extra.get("path") or DEFAULT_PATH)
         self._apps: List[Dict[str, Any]] = self._normalize_apps(extra)
+        # ── Multi-route support ──────────────────────────────────────────
+        # Each entry in ``routes`` is a dict with:
+        #   path        – URL path (e.g. "/wecom-app")
+        #   token       – WeCom callback token
+        #   encoding_aes_key – AES key
+        #   corp_id     – corp id
+        #   corp_secret – corp secret
+        #   agent_id    – agent id
+        #   name        – human-readable name
+        # If ``routes`` is provided we register *all* of them on the same
+        # aiohttp app so a single adapter can serve multiple WeCom apps on
+        # different paths.  The legacy single-route config (path + apps)
+        # still works for backward compatibility.
+        self._routes: List[Dict[str, Any]] = []
+        _raw_routes = extra.get("routes")
+        if isinstance(_raw_routes, list) and _raw_routes:
+            self._routes = [dict(r) for r in _raw_routes if isinstance(r, dict)]
         self._runner: Optional[web.AppRunner] = None
         self._site: Optional[web.TCPSite] = None
         self._app: Optional[web.Application] = None
@@ -75,14 +93,32 @@ class WecomCallbackAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _user_app_key(corp_id: str, user_id: str) -> str:
-        return f"{corp_id}:{user_id}" if corp_id else user_id
+    def _user_app_key(corp_id: str, user_id: str, agent_id: str = "") -> str:
+        base = f"{corp_id}:{user_id}" if corp_id else user_id
+        return f"{base}:{agent_id}" if agent_id else base
 
     @staticmethod
     def _normalize_apps(extra: Dict[str, Any]) -> List[Dict[str, Any]]:
         apps = extra.get("apps")
         if isinstance(apps, list) and apps:
             return [dict(app) for app in apps if isinstance(app, dict)]
+        # Also normalise ``routes`` into the apps list so token refresh
+        # and send() work out of the box.
+        routes = extra.get("routes")
+        if isinstance(routes, list) and routes:
+            _out = []
+            for r in routes:
+                if not isinstance(r, dict):
+                    continue
+                _out.append({
+                    "name": r.get("name") or r.get("path", "default"),
+                    "corp_id": r.get("corp_id", ""),
+                    "corp_secret": r.get("corp_secret", ""),
+                    "agent_id": str(r.get("agent_id", "")),
+                    "token": r.get("token", ""),
+                    "encoding_aes_key": r.get("encoding_aes_key", ""),
+                })
+            return _out
         if extra.get("corp_id"):
             return [
                 {
@@ -101,8 +137,8 @@ class WecomCallbackAdapter(BasePlatformAdapter):
     # ------------------------------------------------------------------
 
     async def connect(self) -> bool:
-        if not self._apps:
-            logger.warning("[WecomCallback] No callback apps configured")
+        if not self._apps and not self._routes:
+            logger.warning("[WecomCallback] No callback apps or routes configured")
             return False
         if not check_wecom_callback_requirements():
             logger.warning("[WecomCallback] aiohttp/httpx not installed")
@@ -124,8 +160,35 @@ class WecomCallbackAdapter(BasePlatformAdapter):
             self._http_client = httpx.AsyncClient(timeout=20.0, limits=platform_httpx_limits())
             self._app = web.Application()
             self._app.router.add_get("/health", self._handle_health)
-            self._app.router.add_get(self._path, self._handle_verify)
-            self._app.router.add_post(self._path, self._handle_callback)
+
+            # ── Register legacy single-path routes (backward compat) ─────
+            # Only register legacy handlers when there is NO routes array.
+            # When routes are present, every app gets its own path handler.
+            if not self._routes and self._apps:
+                self._app.router.add_get(self._path, self._handle_verify)
+                self._app.router.add_post(self._path, self._handle_callback)
+
+            # ── Register multi-route handlers ────────────────────────────
+            for route in self._routes:
+                _path = str(route.get("path", ""))
+                if not _path:
+                    continue
+                # Bind the route dict to the handler via partial
+                from functools import partial
+                self._app.router.add_get(_path, partial(self._handle_verify_route, route=route))
+                self._app.router.add_post(_path, partial(self._handle_callback_route, route=route))
+                # Also merge route into _apps for token refresh / send
+                _app_entry = {
+                    "name": route.get("name") or _path,
+                    "corp_id": route.get("corp_id", ""),
+                    "corp_secret": route.get("corp_secret", ""),
+                    "agent_id": str(route.get("agent_id", "")),
+                    "token": route.get("token", ""),
+                    "encoding_aes_key": route.get("encoding_aes_key", ""),
+                }
+                if _app_entry not in self._apps:
+                    self._apps.append(_app_entry)
+
             self._runner = web.AppRunner(self._app)
             await self._runner.setup()
             self._site = web.TCPSite(self._runner, self._host, self._port)
@@ -133,8 +196,9 @@ class WecomCallbackAdapter(BasePlatformAdapter):
             self._poll_task = asyncio.create_task(self._poll_loop())
             self._mark_connected()
             logger.info(
-                "[WecomCallback] HTTP server listening on %s:%s%s",
-                self._host, self._port, self._path,
+                "[WecomCallback] HTTP server listening on %s:%s (paths: %s)",
+                self._host, self._port,
+                ", ".join(([self._path] if not self._routes else []) + [r.get("path", "") for r in self._routes]),
             )
             for app in self._apps:
                 try:
@@ -185,7 +249,9 @@ class WecomCallbackAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         app = self._resolve_app_for_chat(chat_id)
-        touser = chat_id.split(":", 1)[1] if ":" in chat_id else chat_id
+        # chat_id is "corp_id:user_id:agent_id" — extract just the user_id for touser
+        parts = chat_id.split(":")
+        touser = parts[1] if len(parts) >= 2 else chat_id
         try:
             token = await self._get_access_token(app)
             payload = {
@@ -195,8 +261,10 @@ class WecomCallbackAdapter(BasePlatformAdapter):
                 "text": {"content": content[:2048]},
                 "safe": 0,
             }
+            url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}"
+            logger.info(f"[WecomCallback] Sending to {touser} with agentid {payload['agentid']}")
             resp = await self._http_client.post(
-                f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}",
+                url,
                 json=payload,
             )
             data = resp.json()
@@ -208,16 +276,33 @@ class WecomCallbackAdapter(BasePlatformAdapter):
                 raw_response=data,
             )
         except Exception as exc:
+            logger.error(f"[WecomCallback] Send failed: {exc}")
             return SendResult(success=False, error=str(exc))
 
     def _resolve_app_for_chat(self, chat_id: str) -> Dict[str, Any]:
         """Pick the app associated with *chat_id*, falling back sensibly."""
         app_name = self._user_app_map.get(chat_id)
+        if not app_name and ":" in chat_id:
+            # Try without agent_id suffix (legacy format)
+            parts = chat_id.rsplit(":", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                legacy_key = parts[0]
+                app_name = self._user_app_map.get(legacy_key)
         if not app_name and ":" not in chat_id:
             # Legacy bare user_id — try to find a unique match.
             matching = [k for k in self._user_app_map if k.endswith(f":{chat_id}")]
             if len(matching) == 1:
                 app_name = self._user_app_map.get(matching[0])
+        # NEW: When chat_id has 3 parts (corp_id:user_id:agent_id),
+        # try matching against the _user_app_map keys that end with the same agent_id.
+        if not app_name:
+            parts = chat_id.split(":")
+            if len(parts) == 3:
+                # chat_id = corp_id:user_id:agent_id
+                target_suffix = f":{parts[2]}"
+                matching = [k for k in self._user_app_map if k.endswith(target_suffix)]
+                if len(matching) == 1:
+                    app_name = self._user_app_map.get(matching[0])
         app = self._get_app_by_name(app_name) if app_name else None
         return app or self._apps[0]
 
@@ -232,7 +317,7 @@ class WecomCallbackAdapter(BasePlatformAdapter):
         return web.json_response({"status": "ok", "platform": "wecom_callback"})
 
     async def _handle_verify(self, request: web.Request) -> web.Response:
-        """GET endpoint — WeCom URL verification handshake."""
+        """GET endpoint — WeCom URL verification handshake (legacy single-path)."""
         msg_signature = request.query.get("msg_signature", "")
         timestamp = request.query.get("timestamp", "")
         nonce = request.query.get("nonce", "")
@@ -246,8 +331,21 @@ class WecomCallbackAdapter(BasePlatformAdapter):
                 continue
         return web.Response(status=403, text="signature verification failed")
 
+    async def _handle_verify_route(self, request: web.Request, route: Dict[str, Any]) -> web.Response:
+        """GET endpoint for a specific route — WeCom URL verification handshake."""
+        msg_signature = request.query.get("msg_signature", "")
+        timestamp = request.query.get("timestamp", "")
+        nonce = request.query.get("nonce", "")
+        echostr = request.query.get("echostr", "")
+        try:
+            crypt = self._crypt_for_app(route)
+            plain = crypt.verify_url(msg_signature, timestamp, nonce, echostr)
+            return web.Response(text=plain, content_type="text/plain")
+        except Exception:
+            return web.Response(status=403, text="signature verification failed")
+
     async def _handle_callback(self, request: web.Request) -> web.Response:
-        """POST endpoint — receive an encrypted message callback."""
+        """POST endpoint — receive an encrypted message callback (legacy single-path)."""
         msg_signature = request.query.get("msg_signature", "")
         timestamp = request.query.get("timestamp", "")
         nonce = request.query.get("nonce", "")
@@ -278,6 +376,7 @@ class WecomCallbackAdapter(BasePlatformAdapter):
                     if event.source and event.source.user_id:
                         map_key = self._user_app_key(
                             str(app.get("corp_id") or ""), event.source.user_id,
+                            str(app.get("agent_id") or ""),
                         )
                         self._user_app_map[map_key] = app["name"]
                     await self._message_queue.put(event)
@@ -290,6 +389,46 @@ class WecomCallbackAdapter(BasePlatformAdapter):
                 logger.exception("[WecomCallback] Error handling message")
                 break
         return web.Response(status=400, text="invalid callback payload")
+
+    async def _handle_callback_route(self, request: web.Request, route: Dict[str, Any]) -> web.Response:
+        """POST endpoint for a specific route — receive an encrypted message callback."""
+        msg_signature = request.query.get("msg_signature", "")
+        timestamp = request.query.get("timestamp", "")
+        nonce = request.query.get("nonce", "")
+        body = await request.text()
+
+        try:
+            decrypted = self._decrypt_request(
+                route, body, msg_signature, timestamp, nonce,
+            )
+            event = self._build_event(route, decrypted)
+            if event is not None:
+                # Deduplicate
+                if event.message_id:
+                    now = time.time()
+                    if event.message_id in self._seen_messages:
+                        if now - self._seen_messages[event.message_id] < MESSAGE_DEDUP_TTL_SECONDS:
+                            logger.debug("[WecomCallback] Duplicate MsgId %s, skipping", event.message_id)
+                            return web.Response(text="success", content_type="text/plain")
+                        del self._seen_messages[event.message_id]
+                    self._seen_messages[event.message_id] = now
+                    if len(self._seen_messages) > 2000:
+                        cutoff = now - MESSAGE_DEDUP_TTL_SECONDS
+                        self._seen_messages = {k: v for k, v in self._seen_messages.items() if v > cutoff}
+                # Record which app this user belongs to.
+                if event.source and event.source.user_id:
+                    map_key = self._user_app_key(
+                        str(route.get("corp_id") or ""), event.source.user_id,
+                        str(route.get("agent_id") or ""),
+                    )
+                    self._user_app_map[map_key] = route.get("name", "")
+                await self._message_queue.put(event)
+            return web.Response(text="success", content_type="text/plain")
+        except WeComCryptoError:
+            return web.Response(status=400, text="invalid callback payload")
+        except Exception:
+            logger.exception("[WecomCallback] Error handling message")
+            return web.Response(status=400, text="invalid callback payload")
 
     async def _poll_loop(self) -> None:
         """Drain the message queue and dispatch to the gateway runner."""
@@ -328,7 +467,8 @@ class WecomCallbackAdapter(BasePlatformAdapter):
 
         user_id = root.findtext("FromUserName", default="")
         corp_id = root.findtext("ToUserName", default=app.get("corp_id", ""))
-        scoped_chat_id = self._user_app_key(corp_id, user_id)
+        agent_id = str(app.get("agent_id", ""))
+        scoped_chat_id = self._user_app_key(corp_id, user_id, agent_id)
         content = root.findtext("Content", default="").strip()
         if not content and msg_type == "event":
             content = "/start"
@@ -401,3 +541,68 @@ class WecomCallbackAdapter(BasePlatformAdapter):
             expires_in,
         )
         return token
+
+
+async def _standalone_send(
+    pconfig: PlatformConfig,
+    chat_id: str,
+    message: str,
+    *,
+    thread_id: Optional[str] = None,
+    media_files=None,
+    force_document: bool = False,
+) -> Dict[str, Any]:
+    """Send a WeCom callback message without a live gateway adapter.
+
+    This is used by out-of-process callers such as ``hermes send`` when the
+    gateway is not co-resident with the command process. The callback adapter
+    still needs to obtain a fresh access token from WeCom, so this helper spins
+    up a short-lived HTTP client, sends the message, and closes it again.
+    """
+    if media_files:
+        return {"error": "WeCom callback standalone send does not support media attachments"}
+
+    adapter = WecomCallbackAdapter(pconfig)
+    try:
+        if httpx is None:
+            return {"error": "WeCom callback standalone send requires httpx"}
+
+        from gateway.platforms._http_client_limits import platform_httpx_limits
+
+        limits = platform_httpx_limits()
+        if limits is not None:
+            adapter._http_client = httpx.AsyncClient(timeout=20.0, limits=limits)
+        else:
+            adapter._http_client = httpx.AsyncClient(timeout=20.0)
+        result = await adapter.send(
+            chat_id=chat_id,
+            content=message,
+            metadata={"thread_id": thread_id} if thread_id else None,
+        )
+        if result.success:
+            return {"success": True, "message_id": result.message_id}
+        return {"error": result.error or "WeCom callback standalone send failed"}
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug("[WecomCallback] Standalone send failed", exc_info=True)
+        return {"error": f"WeCom callback standalone send failed: {exc}"}
+    finally:
+        if adapter._http_client is not None:
+            try:
+                await adapter._http_client.aclose()
+            except Exception:
+                pass
+
+
+platform_registry.register(
+    PlatformEntry(
+        name="wecom_callback",
+        label="Wecom Callback",
+        adapter_factory=lambda cfg: WecomCallbackAdapter(cfg),
+        check_fn=check_wecom_callback_requirements,
+        source="builtin",
+        standalone_sender_fn=_standalone_send,
+        install_hint="pip install aiohttp httpx",
+    )
+)
