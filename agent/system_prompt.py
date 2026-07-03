@@ -218,6 +218,20 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
         except Exception:
             pass
 
+    # ── Platform-specific identity injection ────────────────────────
+    # When the bot runs on Discord, inject its own Discord user ID into
+    # the system prompt so the LLM knows "who I am" and can correctly
+    # self-reference via <@USER_ID> syntax.  This prevents the LLM from
+    # hallucinating or conflating channel IDs with user IDs.
+    if platform_key == "discord":
+        _discord_bot_id = os.getenv("DISCORD_BOT_ID", "").strip()
+        if _discord_bot_id:
+            stable_parts.append(
+                f"Your Discord bot user ID is {_discord_bot_id}. "
+                f"When you need to refer to yourself or mention yourself, use <@{_discord_bot_id}>. "
+                f"Do not use any other ID for self-referential mentions."
+            )
+
     # ── Context tier (cwd-dependent, may change between sessions) ─
     context_parts: List[str] = []
 

@@ -1215,9 +1215,16 @@ async def _send_discord(token, chat_id, message, thread_id=None, media_files=Non
             url = f"https://discord.com/api/v10/channels/{chat_id}/messages"
 
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), **_sess_kw) as session:
+            # Build allowed_mentions to restrict mention parsing scope
+            # Only parse user mentions; deny everyone, here, roles, and channel mentions
+            _allowed_mentions = {
+                "parse": ["users"],
+                "replied_user": True,
+            }
+
             # Send text message (skip if empty and media is present)
             if message.strip() or not media_files:
-                async with session.post(url, headers=json_headers, json={"content": message}, **_req_kw) as resp:
+                async with session.post(url, headers=json_headers, json={"content": message, "allowed_mentions": _allowed_mentions}, **_req_kw) as resp:
                     if resp.status not in {200, 201}:
                         body = await resp.text()
                         return _error(f"Discord API error ({resp.status}): {body}")

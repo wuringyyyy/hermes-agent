@@ -448,7 +448,12 @@ PLATFORM_HINTS = {
         "You can send media files natively: include MEDIA:/absolute/path/to/file "
         "in your response. Images (.png, .jpg, .webp) are sent as photo "
         "attachments, audio as file attachments. You can also include image URLs "
-        "in markdown format ![alt](url) and they will be sent as attachments."
+        "in markdown format ![alt](url) and they will be sent as attachments.\n\n"
+        "IMPORTANT: When mentioning users or bots in Discord, use the exact syntax "
+        "`<@USER_ID>` where USER_ID is the numeric Discord user ID. "
+        "Do NOT use channel IDs for user mentions. "
+        "Channel mentions use `<#CHANNEL_ID>` syntax. "
+        "Role mentions use `<@&ROLE_ID>` syntax."
     ),
     "slack": (
         "You are in a Slack workspace communicating with your user. "
